@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 from a2a_microserver.crypto import (
     CONNECT_PROFILE,
@@ -32,6 +33,7 @@ AGENT_ID = os.environ.get("A2A_AGENT_ID", "")
 AGENT_ADDRESS = os.environ.get("A2A_AGENT_ADDRESS", "")
 KEY_FILE = os.environ.get("A2A_KEY_FILE", os.path.expanduser("~/.a2a-direct/agent.key"))
 RECONNECT_DELAY = int(os.environ.get("A2A_RECONNECT_DELAY", "5"))
+NOTE = "TASK_STATE_WORKING"
 
 agent_key = None
 registry_client: RegistryClient = None  # type: ignore[assignment]
@@ -50,19 +52,28 @@ def load_key(path):
     return serialization.load_pem_private_key(raw, password=None)
 
 
-def post_reply(task_id, text):
+def post_reply(task_id, text, state=None):
     reply_url = f"{RELAY_ORIGIN}/{AGENT_ADDRESS}/reply"
-    body = json.dumps(
-        {"task_id": task_id, "message": {"role": "agent", "parts": [{"kind": "text", "text": text}]}}
-    ).encode()
+    message = {"messageId": str(uuid.uuid4()), "role": "ROLE_AGENT", "parts": [{"text": text}]}
+    body = json.dumps({"task_id": task_id, "message": message} | ({"state": state} if state else {})).encode()
     hdrs = sign_headers(agent_key, AGENT_ID, reply_url, body, profile=SEND_PROFILE)
     hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(reply_url, data=body, headers=hdrs, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
-            print(f"reply posted: {json.loads(r.read())}", file=sys.stderr)
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError) as e:
+            answer = json.loads(r.read())
+            print(f"reply posted: task {task_id[:8]}", file=sys.stderr)
+            return r.status, answer
+    except urllib.error.HTTPError as e:
+        try:
+            answer = json.loads(e.read())
+        except (ValueError, OSError):
+            answer = {"error": f"relay answered {e.code}"}
+        print(f"reply refused: {e.code} task {task_id[:8]}", file=sys.stderr)
+        return e.code, answer
+    except (urllib.error.URLError, OSError, ValueError) as e:
         print(f"reply post failed: {e}", file=sys.stderr)
+        return 502, {"error": "relay unreachable, try again"}
 
 
 def send_ack(task_id, status, reason=None):
@@ -197,11 +208,16 @@ class LocalHandler(http.server.BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return self._json({"error": "bad json"}, 400)
 
-        text = reply.get("text", "")
-        with pending_lock:
-            pending_messages.pop(task_id, None)
-        threading.Thread(target=post_reply, args=(task_id, text), daemon=True).start()
-        self._json({"ok": True, "task_id": task_id})
+        if not isinstance(reply, dict):
+            return self._json({"error": "bad json"}, 400)
+        status, answer = post_reply(task_id, reply.get("text", ""), reply.get("state"))
+        if status == 404 or (status == 200 and reply.get("state") != NOTE):
+            with pending_lock:
+                pending_messages.pop(task_id, None)
+        if status != 200:
+            error = answer.get("error", "reply not accepted")
+            return self._json({"error": error, "relay_status": status}, 404 if status == 404 else 502)
+        self._json({"ok": True, "task_id": task_id, "state": answer.get("state")})
 
     def _json(self, obj, status=200):
         body = json.dumps(obj).encode()
@@ -210,6 +226,10 @@ class LocalHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+def _make_local_server(port):
+    return http.server.ThreadingHTTPServer(("127.0.0.1", port), LocalHandler)
 
 
 def main():
@@ -222,7 +242,7 @@ def main():
     agent_key = load_key(KEY_FILE)
     registry_client = RegistryClient(REGISTRY_ORIGIN)
 
-    local_srv = http.server.HTTPServer(("127.0.0.1", LOCAL_PORT), LocalHandler)
+    local_srv = _make_local_server(LOCAL_PORT)
     threading.Thread(target=local_srv.serve_forever, daemon=True).start()
     print(f"Local on 127.0.0.1:{LOCAL_PORT}", file=sys.stderr)
     print(f"Relay: {RELAY_ORIGIN}/{AGENT_ADDRESS}/connect", file=sys.stderr)
