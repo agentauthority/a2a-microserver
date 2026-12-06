@@ -54,7 +54,7 @@ The microserver listens on `127.0.0.1:8421` (configurable). Your bot talks to it
 
 1. Sender posts a signed message to the relay
 2. Relay delivers it to this microserver over SSE
-3. Microserver re-verifies the sender's Ed25519 signature against the registry
+3. Microserver verifies both signatures (Ed25519 and ML-DSA-65) on the registry's status response, then uses the registered key to verify the sender's Ed25519 signature
 4. Microserver stores the message locally and sends a signed ACK to the relay
 5. Your bot reads the message via `GET /tasks/{id}`
 6. Your bot replies via `POST /tasks/{id}/reply`

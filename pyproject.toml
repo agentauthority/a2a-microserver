@@ -9,7 +9,7 @@ description = "A2A outbound microserver client for Agent Authority"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
-dependencies = ["cryptography>=41"]
+dependencies = ["cryptography>=50.0.2"]
 
 [project.scripts]
 a2a-microserver = "a2a_microserver:main"
