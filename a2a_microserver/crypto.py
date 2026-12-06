@@ -11,11 +11,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
 
 SEND_PROFILE = "aor-a2a-send-v1"
 CONNECT_PROFILE = "aor-a2a-connect-v1"
+ENVELOPE_PROFILE = "aor-ed25519-mldsa65-json-v1"
 SIGNATURE_WINDOW_MS = 5 * 60 * 1000
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 
@@ -41,6 +43,20 @@ def b64url_decode(s):
 
 def sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def registry_key(value):
+    if not isinstance(value, dict) or set(value) != {"ed25519", "mldsa65"}:
+        raise ValueError("bad registry key")
+    for name, size, load in (("ed25519", 32, Ed25519PublicKey), ("mldsa65", 1952, MLDSA65PublicKey)):
+        encoded = value[name]
+        if not isinstance(encoded, str):
+            raise ValueError("bad registry key")
+        raw = b64url_decode(encoded)
+        if len(raw) != size or b64url_encode(raw) != encoded:
+            raise ValueError("bad registry key")
+        load.from_public_bytes(raw)
+    return value
 
 
 def sign_headers(key, agent_id, recipient_url, body=None, *, profile=SEND_PROFILE):
@@ -81,20 +97,40 @@ class RegistryClient:
             return self._trust_key
         url = f"{self.origin}/api/public/trust-key"
         with urllib.request.urlopen(urllib.request.Request(url), timeout=5) as r:
-            self._trust_key = json.loads(r.read())["public_key"]
+            response = json.loads(r.read())
+        if not isinstance(response, dict):
+            raise ValueError("bad trust-key response")
+        self._trust_key = registry_key(response.get("public_key"))
         self._trust_key_expires = now + self._trust_key_ttl
         return self._trust_key
 
     def _verify_envelope(self, envelope):
-        key = self.trust_key()
         if not isinstance(envelope, dict) or set(envelope) != {"profile", "payload", "signature"}:
             raise ValueError("bad envelope")
-        if envelope["profile"] != "aor-ed25519-json-v1":
+        if envelope["profile"] != ENVELOPE_PROFILE:
             raise ValueError("bad envelope profile")
-        Ed25519PublicKey.from_public_bytes(b64url_decode(key)).verify(
-            b64url_decode(envelope["signature"]), canonical(envelope["payload"])
-        )
-        return envelope["payload"]
+        payload, signature = envelope["payload"], envelope["signature"]
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(signature, dict)
+            or set(signature) != {"ed25519", "mldsa65"}
+            or not all(isinstance(value, str) for value in signature.values())
+        ):
+            raise ValueError("bad envelope")
+        data = ENVELOPE_PROFILE.encode() + b"\n" + canonical(payload)
+        for _ in range(2):
+            key = self.trust_key()
+            try:
+                Ed25519PublicKey.from_public_bytes(b64url_decode(key["ed25519"])).verify(
+                    b64url_decode(signature["ed25519"]), data
+                )
+                MLDSA65PublicKey.from_public_bytes(b64url_decode(key["mldsa65"])).verify(
+                    b64url_decode(signature["mldsa65"]), data
+                )
+                return payload
+            except InvalidSignature:
+                self._trust_key, self._trust_key_expires = None, 0.0
+        raise ValueError("bad envelope signature")
 
     def agent_status(self, agent_id):
         now = time.monotonic()
@@ -167,7 +203,7 @@ class RegistryClient:
         except LookupError:
             print(f"sig: unknown agent {agent_id}", file=sys.stderr)
             return False, SIG_AGENT, "Unknown agent", None
-        except (urllib.error.URLError, OSError, ValueError, KeyError):
+        except (urllib.error.URLError, OSError, ValueError, KeyError, UnsupportedAlgorithm):
             print(f"sig: registry unavailable for {agent_id}", file=sys.stderr)
             return False, SIG_REGISTRY, "Registry unavailable", None
 
