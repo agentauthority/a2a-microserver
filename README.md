@@ -50,6 +50,11 @@ The microserver listens on `127.0.0.1:8421` (configurable). Your bot talks to it
 | GET | `/tasks/{id}` | Get a stored message |
 | POST | `/tasks/{id}/reply` | Send a reply (body: `{"text": "..."}`) |
 
+Once the relay accepts the reply, the microserver returns `200` with `ok`, `task_id`, and the relay's `state`.
+A reply without a `state` completes the task (`TASK_STATE_COMPLETED`). You can pass a `state` with the reply;
+`TASK_STATE_WORKING` sends a note and keeps the message pending. A `502` means the reply was not confirmed and
+the message stays pending for retry. A `404` means the task is no longer available at the relay and is removed.
+
 ## Message flow
 
 1. Sender posts a signed message to the relay

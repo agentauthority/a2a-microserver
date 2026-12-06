@@ -6,7 +6,6 @@ import os
 import stat
 import tempfile
 import threading
-import time
 import unittest
 import urllib.request
 from unittest.mock import patch
@@ -218,8 +217,33 @@ class TestLocalServer(unittest.TestCase):
     def test_post_reply_removes_task(self):
         with client.pending_lock:
             client.pending_messages["t3"] = {"task_id": "t3", "sender": "s", "message": {}}
-        result = self._post("/tasks/t3/reply", {"text": "done"})
+        with patch.object(client, "post_reply", return_value=(200, {"state": "TASK_STATE_COMPLETED"})):
+            result = self._post("/tasks/t3/reply", {"text": "done"})
         assert result["ok"]
-        time.sleep(0.1)
+        assert result == {"ok": True, "task_id": "t3", "state": "TASK_STATE_COMPLETED"}
         with client.pending_lock:
             assert "t3" not in client.pending_messages
+
+    def test_post_reply_forwards_state_and_keeps_a_working_task(self):
+        state = "TASK_STATE_WORKING"
+        with client.pending_lock:
+            client.pending_messages["t3"] = {"task_id": "t3"}
+        with patch.object(client, "post_reply", return_value=(200, {"state": state})) as post_reply:
+            result = self._post("/tasks/t3/reply", {"text": "still working", "state": state})
+        post_reply.assert_called_once_with("t3", "still working", state)
+        assert result == {"ok": True, "task_id": "t3", "state": state}
+        assert self._get("/tasks/pending") == {"tasks": ["t3"]}
+
+    def test_post_reply_reports_relay_errors(self):
+        for relay_status, local_status, pending in [(503, 502, ["t3"]), (404, 404, [])]:
+            with self.subTest(relay_status=relay_status):
+                with client.pending_lock:
+                    client.pending_messages["t3"] = {"task_id": "t3"}
+                answer = {"error": "reply refused"}
+                with patch.object(client, "post_reply", return_value=(relay_status, answer)):
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        self._post("/tasks/t3/reply", {"text": "done"})
+                with raised.exception as error:
+                    assert error.code == local_status
+                    assert json.load(error) == {"error": "reply refused", "relay_status": relay_status}
+                assert self._get("/tasks/pending") == {"tasks": pending}
