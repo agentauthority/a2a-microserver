@@ -1,6 +1,5 @@
 """Tests for the microserver client: local server and SSE event handling."""
 
-import http.server
 import json
 import os
 import stat
@@ -8,6 +7,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -146,7 +146,7 @@ class TestLocalServer(unittest.TestCase):
         client.RELAY_ORIGIN = "http://localhost:9999"
         with client.pending_lock:
             client.pending_messages.clear()
-        cls.server = http.server.HTTPServer(("127.0.0.1", 0), client.LocalHandler)
+        cls.server = client._make_local_server(0)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -154,6 +154,7 @@ class TestLocalServer(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.server.server_close()
 
     def setUp(self):
         with client.pending_lock:
@@ -233,6 +234,27 @@ class TestLocalServer(unittest.TestCase):
         post_reply.assert_called_once_with("t3", "still working", state)
         assert result == {"ok": True, "task_id": "t3", "state": state}
         assert self._get("/tasks/pending") == {"tasks": ["t3"]}
+
+    def test_pending_requests_are_served_while_a_reply_waits_for_the_relay(self):
+        relay_started = threading.Event()
+        relay_release = threading.Event()
+        with client.pending_lock:
+            client.pending_messages["t3"] = {"task_id": "t3"}
+
+        def delayed_reply(*_args):
+            relay_started.set()
+            assert relay_release.wait(timeout=5)
+            return 200, {"state": "TASK_STATE_COMPLETED"}
+
+        with patch.object(client, "post_reply", side_effect=delayed_reply), ThreadPoolExecutor() as executor:
+            reply = executor.submit(self._post, "/tasks/t3/reply", {"text": "done"})
+            try:
+                assert relay_started.wait(timeout=2)
+                assert self._get("/tasks/pending") == {"tasks": ["t3"]}
+                assert not reply.done()
+            finally:
+                relay_release.set()
+            assert reply.result(timeout=2)["state"] == "TASK_STATE_COMPLETED"
 
     def test_post_reply_reports_relay_errors(self):
         for relay_status, local_status, pending in [(503, 502, ["t3"]), (404, 404, [])]:

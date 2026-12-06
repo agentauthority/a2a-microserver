@@ -228,6 +228,10 @@ class LocalHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def _make_local_server(port):
+    return http.server.ThreadingHTTPServer(("127.0.0.1", port), LocalHandler)
+
+
 def main():
     global agent_key, registry_client
 
@@ -238,7 +242,7 @@ def main():
     agent_key = load_key(KEY_FILE)
     registry_client = RegistryClient(REGISTRY_ORIGIN)
 
-    local_srv = http.server.HTTPServer(("127.0.0.1", LOCAL_PORT), LocalHandler)
+    local_srv = _make_local_server(LOCAL_PORT)
     threading.Thread(target=local_srv.serve_forever, daemon=True).start()
     print(f"Local on 127.0.0.1:{LOCAL_PORT}", file=sys.stderr)
     print(f"Relay: {RELAY_ORIGIN}/{AGENT_ADDRESS}/connect", file=sys.stderr)
