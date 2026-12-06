@@ -153,7 +153,12 @@ def test_sse_accepts_signed_message_with_hybrid_registry_envelope(registry, monk
     )
 
     send_ack.assert_called_once_with("task-1", "accepted")
-    assert pending["task-1"] == {"task_id": "task-1", "sender": SENDER_ID, "message": message}
+    assert pending["task-1"] == {
+        "task_id": "task-1",
+        "sender": SENDER_ID,
+        "message": message,
+        "label": "signed by agent key",
+    }
 
 
 def test_sse_rejects_when_backend_does_not_support_mldsa65(registry, monkeypatch):
