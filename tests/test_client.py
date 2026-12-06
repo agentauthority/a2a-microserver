@@ -5,15 +5,25 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
 from a2a_microserver import client
-from a2a_microserver.crypto import SEND_PROFILE, RegistryClient, b64url_encode, sign_headers
+from a2a_microserver.crypto import (
+    ENVELOPE_PROFILE,
+    SEND_PROFILE,
+    RegistryClient,
+    b64url_encode,
+    canonical,
+    sha256_hex,
+    sign_headers,
+)
 
 
 # ---- Fake registry ----
@@ -40,6 +50,32 @@ class FakeRegistry(RegistryClient):
         if agent_id not in self._agents:
             raise LookupError(agent_id)
         return self._agents[agent_id]
+
+
+def vouched_event(message, **claims):
+    keys = {"ed25519": Ed25519PrivateKey.generate(), "mldsa65": MLDSA65PrivateKey.generate()}
+    public_keys = {name: b64url_encode(key.public_key().public_bytes_raw()) for name, key in keys.items()}
+    payload = {
+        "profile": "aa-relay-vouch-v1",
+        "kind": "message",
+        "agent_id": SENDER_ID,
+        "address": AGENT_ADDRESS,
+        "digest": sha256_hex(canonical(message)),
+        "issued_at": time.time_ns() // 1_000_000,
+    } | claims
+    data = ENVELOPE_PROFILE.encode() + b"\n" + canonical(payload)
+    event = {
+        "task_id": "task-vouched",
+        "sender_agent_id": SENDER_ID,
+        "message_id": message["messageId"],
+        "message": message,
+        "voucher": {
+            "profile": ENVELOPE_PROFILE,
+            "payload": payload,
+            "signature": {name: b64url_encode(key.sign(data)) for name, key in keys.items()},
+        },
+    }
+    return event, public_keys
 
 
 # ---- Tests ----
@@ -136,6 +172,46 @@ class TestHandleSSEEvent(unittest.TestCase):
         with client.pending_lock:
             assert "label" not in client.pending_messages["task-unsigned"]
 
+    def test_voucher_for_different_text_is_rejected(self):
+        message = {"messageId": "turn-1", "parts": [{"text": "original"}]}
+        event, public_keys = vouched_event(message)
+        event["message"] = message | {"parts": [{"text": "changed"}]}
+        with patch.object(client.registry_client, "trust_key", return_value=public_keys), patch.object(
+            client, "send_ack"
+        ) as send_ack:
+            client.handle_sse_event(event)
+        send_ack.assert_called_once_with(
+            "task-vouched", "rejected", reason="Voucher does not match", message_id="turn-1"
+        )
+        assert "task-vouched" not in client.pending_messages
+
+    def test_old_voucher_is_rejected(self):
+        event, public_keys = vouched_event({"messageId": "turn-1"}, issued_at=1)
+        with patch.object(client.registry_client, "trust_key", return_value=public_keys), patch.object(
+            client, "send_ack"
+        ) as send_ack:
+            client.handle_sse_event(event)
+        send_ack.assert_called_once_with(
+            "task-vouched", "rejected", reason="Signed too long ago", message_id="turn-1"
+        )
+        assert "task-vouched" not in client.pending_messages
+
+    def test_voucher_redelivery_is_allowed_only_for_the_same_task(self):
+        event, public_keys = vouched_event({"messageId": "turn-1"})
+        with patch.object(client.registry_client, "trust_key", return_value=public_keys), patch.object(
+            client, "send_ack"
+        ) as send_ack:
+            client.handle_sse_event(event)
+            client.handle_sse_event(event)
+            client.handle_sse_event(event | {"task_id": "task-replayed"})
+        assert [call.args for call in send_ack.call_args_list] == [
+            ("task-vouched", "accepted"),
+            ("task-vouched", "accepted"),
+            ("task-replayed", "rejected"),
+        ]
+        assert send_ack.call_args.kwargs["reason"] == "Already delivered as another task"
+        assert "task-replayed" not in client.pending_messages
+
 
 class TestLocalServer(unittest.TestCase):
     @classmethod
@@ -214,6 +290,22 @@ class TestLocalServer(unittest.TestCase):
             assert False, "should have raised"
         except urllib.error.HTTPError as e:
             assert e.code == 404
+
+    def test_get_verified_owner_bot_task_includes_text_and_label(self):
+        message = {"role": "user", "messageId": "turn-1", "parts": [{"kind": "text", "text": "from the owner bot"}]}
+        event, public_keys = vouched_event(message)
+        registry = FakeRegistry()
+        with patch.object(client, "registry_client", registry), patch.object(
+            registry, "trust_key", return_value=public_keys
+        ), patch.object(client, "send_ack") as send_ack:
+            client.handle_sse_event(event)
+        assert self._get("/tasks/task-vouched") == {
+            "task_id": "task-vouched",
+            "sender": SENDER_ID,
+            "message": message,
+            "label": "vouched for by Agent Authority",
+        }
+        send_ack.assert_called_once_with("task-vouched", "accepted", message_id="turn-1")
 
     def test_post_reply_removes_task(self):
         with client.pending_lock:

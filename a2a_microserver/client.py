@@ -1,7 +1,7 @@
 """A2A microserver: outbound SSE client for the Agent Authority relay.
 
-Message pipe only. Receives messages via SSE, re-verifies sender
-signatures, stores them locally for the bot, posts replies back.
+Message pipe only. Receives messages via SSE, checks sender signatures
+or registry vouchers, stores them locally for the bot, posts replies back.
 """
 
 import http.client
@@ -20,7 +20,10 @@ import uuid
 from a2a_microserver.crypto import (
     CONNECT_PROFILE,
     SEND_PROFILE,
+    SIGNATURE_WINDOW_MS,
     RegistryClient,
+    canonical,
+    sha256_hex,
     sign_headers,
 )
 from cryptography.hazmat.primitives import serialization
@@ -33,13 +36,16 @@ AGENT_ID = os.environ.get("A2A_AGENT_ID", "")
 AGENT_ADDRESS = os.environ.get("A2A_AGENT_ADDRESS", "")
 KEY_FILE = os.environ.get("A2A_KEY_FILE", os.path.expanduser("~/.a2a-direct/agent.key"))
 RECONNECT_DELAY = int(os.environ.get("A2A_RECONNECT_DELAY", "5"))
+MESSAGE_TTL_MS = int(os.environ.get("A2A_MESSAGE_TTL_MS", str(24 * 3600 * 1000)))
 NOTE = "TASK_STATE_WORKING"
+VOUCHED = "vouched for by Agent Authority"
 
 agent_key = None
 registry_client: RegistryClient = None  # type: ignore[assignment]
 
 pending_messages: dict[str, dict] = {}
 pending_lock = threading.Lock()
+seen_vouchers: dict[str, tuple[str, int]] = {}
 
 
 def load_key(path):
@@ -76,9 +82,11 @@ def post_reply(task_id, text, state=None):
         return 502, {"error": "relay unreachable, try again"}
 
 
-def send_ack(task_id, status, reason=None):
+def send_ack(task_id, status, reason=None, message_id=None):
     ack_url = f"{RELAY_ORIGIN}/{AGENT_ADDRESS}/ack"
     payload = {"task_id": task_id, "status": status}
+    if message_id:
+        payload["message_id"] = message_id
     if reason:
         payload["reason"] = reason
     body = json.dumps(payload).encode()
@@ -92,13 +100,46 @@ def send_ack(task_id, status, reason=None):
         print(f"ack failed: {e}", file=sys.stderr)
 
 
-def handle_sse_event(event):
-    task_id = event.get("task_id", "")
-    sender = event.get("sender_agent_id", "")
-    item = {"task_id": task_id, "sender": sender}
+def _vouched_message(event):
+    message, voucher = event.get("message"), event.get("voucher")
+    try:
+        payload = registry_client._verify_envelope(voucher)
+    except Exception:
+        return None
+    good = (
+        payload.get("profile") == "aa-relay-vouch-v1"
+        and (payload.get("kind"), payload.get("agent_id"), payload.get("address"))
+        == ("message", event.get("sender_agent_id"), AGENT_ADDRESS)
+        and payload.get("digest") == sha256_hex(canonical(message))
+    )
+    return message if good else None
 
+
+def _check_voucher_delivery(event, task_id):
+    message = _vouched_message(event)
+    if message is None:
+        return None, "Voucher does not match"
+    voucher = event["voucher"]
+    signed_at = voucher["payload"].get("issued_at")
+    now = time.time_ns() // 1_000_000
+    if not isinstance(signed_at, int) or not -SIGNATURE_WINDOW_MS <= now - signed_at <= (
+        MESSAGE_TTL_MS + SIGNATURE_WINDOW_MS
+    ):
+        return None, "Signed too long ago"
+    digest = sha256_hex(canonical(voucher))
+    with pending_lock:
+        for expired in [key for key, (_, expires) in seen_vouchers.items() if expires < now]:
+            del seen_vouchers[expired]
+        if digest in seen_vouchers and seen_vouchers[digest][0] != task_id:
+            return None, "Already delivered as another task"
+        seen_vouchers[digest] = (task_id, signed_at + MESSAGE_TTL_MS)
+    return message, None
+
+
+def _signed_message(event, task_id, sender):
     raw_body = event.get("body")
     sender_headers = event.get("sender_headers", {})
+    label = None
     if raw_body and sender_headers:
         recipient_url = f"{RELAY_ORIGIN}/{AGENT_ADDRESS}/"
         ok, _code, msg, verified = registry_client.verify_sender(
@@ -111,20 +152,40 @@ def handle_sse_event(event):
         if not ok or verified != sender:
             msg = msg or "Sender mismatch"
             print(f"re-verify failed for {sender} on task {task_id}: {msg}", file=sys.stderr)
-            send_ack(task_id, "rejected", reason=msg)
-            return
-        item["label"] = "signed by agent key"
+            return None, None, msg
+        label = "signed by agent key"
 
     try:
         rpc = json.loads(raw_body) if raw_body else {}
         message = rpc.get("params", {}).get("message", {})
     except (json.JSONDecodeError, AttributeError):
         message = {}
+    return message, label, None
 
+
+def handle_sse_event(event):
+    task_id = event.get("task_id", "")
+    sender = event.get("sender_agent_id", "")
+    ack = {}
+    if "voucher" in event:
+        ack["message_id"] = event.get("message_id")
+        message, reason = _check_voucher_delivery(event, task_id)
+        label = VOUCHED
+        if reason:
+            print(f"voucher check failed for {sender} on task {task_id}: {reason}", file=sys.stderr)
+    else:
+        message, label, reason = _signed_message(event, task_id, sender)
+    if reason:
+        send_ack(task_id, "rejected", reason=reason, **ack)
+        return
+
+    item = {"task_id": task_id, "sender": sender, "message": message}
+    if label:
+        item["label"] = label
     with pending_lock:
-        pending_messages[task_id] = item | {"message": message}
+        pending_messages[task_id] = item
     print(f"message verified and stored: {sender} task {task_id[:8]}", file=sys.stderr)
-    send_ack(task_id, "accepted")
+    send_ack(task_id, "accepted", **ack)
 
 
 def sse_connect():
