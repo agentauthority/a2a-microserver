@@ -122,9 +122,8 @@ def _check_voucher_delivery(event, task_id):
     voucher = event["voucher"]
     signed_at = voucher["payload"].get("issued_at")
     now = time.time_ns() // 1_000_000
-    if not isinstance(signed_at, int) or not -SIGNATURE_WINDOW_MS <= now - signed_at <= (
-        MESSAGE_TTL_MS + SIGNATURE_WINDOW_MS
-    ):
+    max_age = MESSAGE_TTL_MS + SIGNATURE_WINDOW_MS
+    if not isinstance(signed_at, int) or not -SIGNATURE_WINDOW_MS <= now - signed_at <= max_age:
         return None, "Signed too long ago"
     digest = sha256_hex(canonical(voucher))
     with pending_lock:
@@ -132,7 +131,7 @@ def _check_voucher_delivery(event, task_id):
             del seen_vouchers[expired]
         if digest in seen_vouchers and seen_vouchers[digest][0] != task_id:
             return None, "Already delivered as another task"
-        seen_vouchers[digest] = (task_id, signed_at + MESSAGE_TTL_MS)
+        seen_vouchers[digest] = (task_id, signed_at + max_age)
     return message, None
 
 

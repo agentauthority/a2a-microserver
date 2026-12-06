@@ -212,6 +212,23 @@ class TestHandleSSEEvent(unittest.TestCase):
         assert send_ack.call_args.kwargs["reason"] == "Already delivered as another task"
         assert "task-replayed" not in client.pending_messages
 
+    def test_voucher_replay_is_rejected_through_the_end_of_the_acceptance_window(self):
+        issued_at = time.time_ns() // 1_000_000
+        event, public_keys = vouched_event({"messageId": "turn-1"}, issued_at=issued_at)
+        expires_at = issued_at + client.MESSAGE_TTL_MS + client.SIGNATURE_WINDOW_MS
+        with patch.object(client.registry_client, "trust_key", return_value=public_keys), patch.object(
+            client, "send_ack"
+        ) as send_ack, patch.object(client.time, "time_ns", return_value=issued_at * 1_000_000) as clock:
+            client.handle_sse_event(event)
+            send_ack.assert_called_once_with("task-vouched", "accepted", message_id="turn-1")
+            send_ack.reset_mock()
+            clock.return_value = expires_at * 1_000_000
+            client.handle_sse_event(event | {"task_id": "task-replayed"})
+        send_ack.assert_called_once_with(
+            "task-replayed", "rejected", reason="Already delivered as another task", message_id="turn-1"
+        )
+        assert "task-replayed" not in client.pending_messages
+
 
 class TestLocalServer(unittest.TestCase):
     @classmethod
