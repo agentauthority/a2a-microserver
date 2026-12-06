@@ -84,22 +84,25 @@ def send_ack(task_id, status, reason=None):
 def handle_sse_event(event):
     task_id = event.get("task_id", "")
     sender = event.get("sender_agent_id", "")
+    item = {"task_id": task_id, "sender": sender}
 
     raw_body = event.get("body")
     sender_headers = event.get("sender_headers", {})
     if raw_body and sender_headers:
         recipient_url = f"{RELAY_ORIGIN}/{AGENT_ADDRESS}/"
-        ok, _code, msg, _aid = registry_client.verify_sender(
+        ok, _code, msg, verified = registry_client.verify_sender(
             raw_body.encode() if isinstance(raw_body, str) else raw_body,
             sender_headers,
             recipient_url,
             profile=SEND_PROFILE,
             skip_replay=True,
         )
-        if not ok:
+        if not ok or verified != sender:
+            msg = msg or "Sender mismatch"
             print(f"re-verify failed for {sender} on task {task_id}: {msg}", file=sys.stderr)
             send_ack(task_id, "rejected", reason=msg)
             return
+        item["label"] = "signed by agent key"
 
     try:
         rpc = json.loads(raw_body) if raw_body else {}
@@ -108,7 +111,7 @@ def handle_sse_event(event):
         message = {}
 
     with pending_lock:
-        pending_messages[task_id] = {"task_id": task_id, "sender": sender, "message": message}
+        pending_messages[task_id] = item | {"message": message}
     print(f"message verified and stored: {sender} task {task_id[:8]}", file=sys.stderr)
     send_ack(task_id, "accepted")
 

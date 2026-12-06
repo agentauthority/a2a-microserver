@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 import urllib.request
+from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -114,6 +115,28 @@ class TestHandleSSEEvent(unittest.TestCase):
         with client.pending_lock:
             assert "task-bad" not in client.pending_messages
 
+    def test_signed_message_with_mismatched_sender_rejected(self):
+        url = f"{client.RELAY_ORIGIN}/{AGENT_ADDRESS}/"
+        body = json.dumps({"params": {"message": {}}})
+        event = {
+            "task_id": "task-mismatch",
+            "sender_agent_id": "different-agent",
+            "body": body,
+            "sender_headers": sign_headers(SENDER_KEY, SENDER_ID, url, body.encode()),
+        }
+        with patch.object(client, "send_ack") as send_ack:
+            client.handle_sse_event(event)
+        send_ack.assert_called_once_with("task-mismatch", "rejected", reason="Sender mismatch")
+        with client.pending_lock:
+            assert "task-mismatch" not in client.pending_messages
+
+    def test_unsigned_message_not_labeled(self):
+        event = {"task_id": "task-unsigned", "sender_agent_id": SENDER_ID, "label": "signed by agent key"}
+        with patch.object(client, "send_ack"):
+            client.handle_sse_event(event)
+        with client.pending_lock:
+            assert "label" not in client.pending_messages["task-unsigned"]
+
 
 class TestLocalServer(unittest.TestCase):
     @classmethod
@@ -162,6 +185,28 @@ class TestLocalServer(unittest.TestCase):
             client.pending_messages["t2"] = {"task_id": "t2", "sender": "s", "message": {"text": "hi"}}
         result = self._get("/tasks/t2")
         assert result["task_id"] == "t2"
+
+    def test_get_verified_signed_task_includes_label(self):
+        client.registry_client = FakeRegistry()
+        message = {"role": "user", "parts": [{"kind": "text", "text": "hello"}]}
+        body = json.dumps({"jsonrpc": "2.0", "method": "SendMessage", "params": {"message": message}})
+        url = f"{client.RELAY_ORIGIN}/{AGENT_ADDRESS}/"
+        with patch.object(client, "send_ack") as send_ack:
+            client.handle_sse_event(
+                {
+                    "task_id": "task-signed",
+                    "sender_agent_id": SENDER_ID,
+                    "body": body,
+                    "sender_headers": sign_headers(SENDER_KEY, SENDER_ID, url, body.encode()),
+                }
+            )
+        send_ack.assert_called_once_with("task-signed", "accepted")
+        assert self._get("/tasks/task-signed") == {
+            "task_id": "task-signed",
+            "sender": SENDER_ID,
+            "message": message,
+            "label": "signed by agent key",
+        }
 
     def test_get_missing_task(self):
         try:
