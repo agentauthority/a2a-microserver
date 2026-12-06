@@ -4,8 +4,9 @@ from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey, MLDSA65PublicKey
 
 from a2a_microserver import client
 from a2a_microserver.crypto import SIG_REGISTRY, RegistryClient, b64url_encode, canonical, sign_headers
@@ -153,3 +154,26 @@ def test_sse_accepts_signed_message_with_hybrid_registry_envelope(registry, monk
 
     send_ack.assert_called_once_with("task-1", "accepted")
     assert pending["task-1"] == {"task_id": "task-1", "sender": SENDER_ID, "message": message}
+
+
+def test_sse_rejects_when_backend_does_not_support_mldsa65(registry, monkeypatch):
+    registry_client, sender = registry()
+    load_key = Mock(side_effect=UnsupportedAlgorithm("ML-DSA-65 unavailable"))
+    monkeypatch.setattr(MLDSA65PublicKey, "from_public_bytes", load_key)
+    monkeypatch.setattr(client, "registry_client", registry_client)
+    monkeypatch.setattr(client, "RELAY_ORIGIN", "https://relay.example")
+    monkeypatch.setattr(client, "AGENT_ADDRESS", "a/test-recipient")
+    pending = {}
+    send_ack = Mock()
+    monkeypatch.setattr(client, "pending_messages", pending)
+    monkeypatch.setattr(client, "send_ack", send_ack)
+    body = "{}"
+    headers = sign_headers(sender, SENDER_ID, "https://relay.example/a/test-recipient/", body.encode())
+
+    client.handle_sse_event(
+        {"task_id": "task-1", "sender_agent_id": SENDER_ID, "body": body, "sender_headers": headers}
+    )
+
+    load_key.assert_called_once()
+    send_ack.assert_called_once_with("task-1", "rejected", reason="Registry unavailable")
+    assert not pending

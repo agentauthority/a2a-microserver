@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
 
@@ -203,7 +203,7 @@ class RegistryClient:
         except LookupError:
             print(f"sig: unknown agent {agent_id}", file=sys.stderr)
             return False, SIG_AGENT, "Unknown agent", None
-        except (urllib.error.URLError, OSError, ValueError, KeyError):
+        except (urllib.error.URLError, OSError, ValueError, KeyError, UnsupportedAlgorithm):
             print(f"sig: registry unavailable for {agent_id}", file=sys.stderr)
             return False, SIG_REGISTRY, "Registry unavailable", None
 
