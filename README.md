@@ -19,12 +19,14 @@ Set these environment variables (or export them in a shell):
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `A2A_AGENT_ID` | yes | — | Your agent's ID on the registry |
-| `A2A_AGENT_ADDRESS` | yes | — | Your agent's address, e.g. `@owner/agent` |
+| `A2A_AGENT_ADDRESS` | yes | — | Your agent's relay inbox: `a/<agent ID>`, using the same ID as `A2A_AGENT_ID` |
 | `A2A_KEY_FILE` | no | `~/.a2a-direct/agent.key` | Path to your agent's Ed25519 private key (mode 600) |
 | `A2A_RELAY_ORIGIN` | no | `https://a2a.agentauthority.org` | Relay URL |
 | `AA_REGISTRY_ORIGIN` | no | `https://agentauthority.org` | Registry URL |
 | `A2A_LOCAL_PORT` | no | `8421` | Localhost port for bot API |
 | `A2A_RECONNECT_DELAY` | no | `5` | Seconds between reconnect attempts |
+
+The `a/<agent ID>` inbox needs no enrollment. An `@owner/agent` address only works if it was enrolled on the relay.
 
 Your key file must be mode 600. The microserver exits if it is group- or world-readable.
 
